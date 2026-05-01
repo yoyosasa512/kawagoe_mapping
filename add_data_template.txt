@@ -1,0 +1,19 @@
+-- 1件追加するSQL
+
+INSERT INTO spots (name, display_name, latitude, longitude, description, tags)
+VALUES (
+    'スポットの正式名称', 
+    '【カテゴリ】表示用名称', 
+    35.123456, 
+    139.123456, 
+    'ここにはスポットの詳しい説明文を記述します。', 
+    '#タグ1 #タグ2'
+);
+
+
+-- 複数行追加するSQL
+INSERT INTO spots (name, display_name, latitude, longitude, description, tags)
+VALUES 
+    ('名称A', '表示名A', 35.111111, 139.111111, '説明A', '#タグA'),
+    ('名称B', '表示名B', 35.222222, 139.222222, '説明B', '#タグB'),
+    ('名称C', '表示名C', 35.333333, 139.333333, '説明C', '#タグC');
