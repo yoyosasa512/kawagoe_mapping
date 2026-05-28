@@ -295,7 +295,7 @@
                     foreach ($tagArray as $tag) {
                         $cleanTag = ltrim($tag, '#'); // #があれば除去
                         if (!empty($cleanTag) && 
-                            mb_strpos($query, $cleanTag) !== false && 
+                            (mb_strpos($query, $cleanTag) !== false || mb_strpos($query, $spotName) !== false) && 
                             mb_strpos($ndlTitlesCombined, $cleanTag) !== false) {
                             $isMatched = true;
                             break;
