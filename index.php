@@ -283,9 +283,10 @@
             $spots = $stmt->fetchAll();
 
             foreach ($spots as $spot) {
+                $spotName = trim($spot['name']);
                 $isMatched = false;
                 // 1. スポットの具体的な名前が文献タイトルに含まれているか（最優先・高精度）
-                if (mb_strpos($ndlTitlesCombined, $spot['name']) !== false) {
+                if ($spotName !== '' && mb_strpos($ndlTitlesCombined, $spotName) !== false) {
                     $isMatched = true;
                 } else {
                     // 2. 検索クエリにタグが含まれ、かつ文献タイトルにもそのタグが含まれているか（カテゴリ検索対応）
