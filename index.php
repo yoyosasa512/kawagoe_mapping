@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>API sample</title>
+    <title>国会図書館検索システム</title>
     <style>
         /* 背景画像の設定 */
         body {
