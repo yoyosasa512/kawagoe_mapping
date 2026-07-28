@@ -22,4 +22,4 @@ jobs:
           -H "Authorization: Bearer ${{ secrets.SUPABASE_ANON_KEY }}"
 
       - name: Keepalive Workflow
-        uses: gautamkrishnar/keepalive-workflow@v2
+        uses: liskin/gh-workflow-keepalive@v1
