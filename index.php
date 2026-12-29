@@ -197,40 +197,114 @@
     }
     $cacheFile = $cacheDir . '/' . md5($normalizedQuery) . '.xml';
     $cacheLimit = 86400; // キャッシュ有効期限（24時間 = 86400秒）
+    $cacheFallbackLimit = 604800; // API失敗時のフォールバック用保持期限（7日間 = 604800秒）
 
-    // 古いキャッシュファイルを削除（クリーンアップ処理）
-    foreach (glob($cacheDir . "/*.xml") as $file) {
-        if (is_file($file) && (time() - filemtime($file) > $cacheLimit)) {
-            unlink($file);
+    // 保持期限を超えた古いキャッシュファイルのみ削除（API失敗時のフォールバックを残す）
+    foreach (glob($cacheDir . "/*.xml") ?: [] as $file) {
+        if (is_file($file) && (time() - filemtime($file) > $cacheFallbackLimit)) {
+            @unlink($file);
         }
     }
 
     $response = false;
+    $xml = false;
+    $usedFallbackCache = false;
+
+    $prevLibxmlErrors = libxml_use_internal_errors(true);
 
     // キャッシュが存在し、かつ期限内かチェック
     if (file_exists($cacheFile) && (time() - filemtime($cacheFile) < $cacheLimit)) {
-        $response = file_get_contents($cacheFile);
-    } else {
+        $cached = @file_get_contents($cacheFile);
+        $cachedXml = $cached ? simplexml_load_string($cached) : false;
+        if ($cachedXml !== false) {
+            $response = $cached;
+            $xml = $cachedXml;
+        } else {
+            libxml_clear_errors();
+        }
+    }
+
+    if ($xml === false) {
         // キャッシュがない、または古い場合はAPIを叩く
         $options = [
             'http' => [
                 'method' => 'GET',
-                'header' => 'User-Agent: MySearchApp/1.0 (Contact: your-email@example.com)'
+                'header' => "User-Agent: KawagoeMapping/1.0 (https://github.com/yoyosasa512/kawagoe_mapping)\r\n" .
+                            "Accept: application/xml, text/xml;q=0.9, */*;q=0.8\r\n",
+                'timeout' => 15,
+                'ignore_errors' => true,
             ]
         ];
         $context = stream_context_create($options);
-        $response = @file_get_contents($url, false, $context);
-        
-        if ($response) {
-            file_put_contents($cacheFile, $response);
+        error_clear_last();
+        $http_response_header = [];
+        $rawResponse = @file_get_contents($url, false, $context);
+
+        $statusLine = '';
+        foreach ($http_response_header as $headerLine) {
+            if (stripos($headerLine, 'HTTP/') === 0) {
+                $statusLine = $headerLine;
+            }
+        }
+        $statusCode = 0;
+        if (preg_match('/\s(\d{3})\b/', $statusLine, $m)) {
+            $statusCode = (int)$m[1];
+        }
+
+        $diagHeaders = [];
+        foreach ($http_response_header as $headerLine) {
+            if (preg_match('/^(via|x-cache|x-amz-cf-id|retry-after|server|content-type):/i', $headerLine)) {
+                $diagHeaders[] = $headerLine;
+            }
+        }
+        $diagHeaderText = implode(' | ', $diagHeaders);
+
+        if ($rawResponse === false) {
+            $lastError = error_get_last()['message'] ?? 'unknown error';
+            error_log(sprintf('[NDL API Error] query="%s" url="%s" status="%s" error="%s" headers="%s"', $normalizedQuery, $url, $statusLine, $lastError, $diagHeaderText));
+        } elseif ($statusCode < 200 || $statusCode >= 300) {
+            $bodyPreview = preg_replace('/\s+/', ' ', mb_substr($rawResponse, 0, 300));
+            error_log(sprintf('[NDL API HTTP Error] query="%s" status="%s" headers="%s" body="%s"', $normalizedQuery, $statusLine, $diagHeaderText, $bodyPreview));
+        } else {
+            $parsedXml = simplexml_load_string($rawResponse);
+            if ($parsedXml === false) {
+                $xmlErrors = array_map(fn($err) => trim($err->message), libxml_get_errors());
+                libxml_clear_errors();
+                $bodyPreview = preg_replace('/\s+/', ' ', mb_substr($rawResponse, 0, 300));
+                error_log(sprintf('[NDL API XML Error] query="%s" status="%s" xml_errors="%s" body="%s"', $normalizedQuery, $statusLine, implode('; ', $xmlErrors), $bodyPreview));
+            } else {
+                $response = $rawResponse;
+                $xml = $parsedXml;
+                if (@file_put_contents($cacheFile, $rawResponse) === false) {
+                    error_log(sprintf('[NDL Cache Warning] failed to write cache file: %s', $cacheFile));
+                }
+            }
+        }
+
+        // API取得に失敗した場合、期限切れでも既存キャッシュがあればフォールバック表示
+        if ($xml === false && file_exists($cacheFile)) {
+            $fallback = @file_get_contents($cacheFile);
+            $fallbackXml = $fallback ? simplexml_load_string($fallback) : false;
+            if ($fallbackXml !== false) {
+                $response = $fallback;
+                $xml = $fallbackXml;
+                $usedFallbackCache = true;
+                error_log(sprintf('[NDL Cache Fallback] query="%s" file="%s" mtime="%s"', $normalizedQuery, basename($cacheFile), date('c', filemtime($cacheFile))));
+            } else {
+                libxml_clear_errors();
+            }
         }
     }
 
-    $xml = $response ? simplexml_load_string($response) : false;
+    libxml_use_internal_errors($prevLibxmlErrors);
     $ndlTitlesCombined = "";
 
     echo '<div class="main-container">';
     echo '<div id="results-container">';
+
+    if ($usedFallbackCache) {
+        echo '<p style="font-size: 0.9em; color: #7a5c38; background: rgba(255, 248, 230, 0.9); padding: 10px 12px; border-radius: 6px;">現在APIから最新データを取得できないため、保存済みの検索結果を表示しています。</p>';
+    }
 
     if ($xml && isset($xml->channel->item)) {
         foreach ($xml->channel->item as $item) {
