@@ -1,3 +1,10 @@
+<?php
+// Render のヘルスチェック等の HEAD リクエストでは API / DB アクセスを行わず早期応答
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'HEAD') {
+    http_response_code(200);
+    exit;
+}
+?>
 <!DOCTYPE html>
 <html lang="ja">
 
@@ -190,30 +197,127 @@
     // シンプルな構成に戻す：成功実績のある title パラメータを使用し、絞り込みを解除
     $url = "https://ndlsearch.ndl.go.jp/api/opensearch?title=" . urlencode($normalizedQuery) . "&cnt=20";
 
-    // キャッシュ設定
+    // DB接続を初期化（キャッシュ永続化とスポット抽出で共有）
+    $pdo = null;
+    $dbErrorMessage = null;
+    try {
+        // 環境変数からDB情報を取得（Docker/Render対応）
+        $dbUrl = getenv('DATABASE_URL');
+        if ($dbUrl) {
+            // DATABASE_URL形式 (postgresql://user:pass@host:port/dbname?query) を解析
+            $p = parse_url($dbUrl);
+            $dbHost = $p['host'] ?? 'localhost';
+            $dbPort = $p['port'] ?? '5432';
+            $dbUser = $p['user'] ?? 'postgres';
+            $dbPass = $p['pass'] ?? '';
+            $dbName = ltrim($p['path'] ?? 'postgres', '/');
+            $dbQuery = $p['query'] ?? '';
+
+            $dsn = "pgsql:host={$dbHost};port={$dbPort};dbname={$dbName}";
+            if (!empty($dbQuery)) {
+                parse_str($dbQuery, $params);
+                foreach ($params as $k => $v) {
+                    $dsn .= ";{$k}={$v}";
+                }
+            }
+        } else {
+            // 個別の環境変数からの取得（従来通りのフォールバック）
+            $dbHost = getenv('DB_HOST') ?: 'localhost';
+            $dbName = getenv('DB_NAME') ?: 'postgres';
+            $dbUser = getenv('DB_USER') ?: 'root';
+            $dbPass = getenv('DB_PASS') ?: '';
+            $dbPort = getenv('DB_PORT') ?: '5432';
+            $dsn = "pgsql:host={$dbHost};port={$dbPort};dbname={$dbName}";
+        }
+
+        $pdo = new PDO($dsn, $dbUser, $dbPass, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_TIMEOUT => 5,
+        ]);
+    } catch (PDOException $e) {
+        $dbErrorMessage = $e->getMessage();
+        error_log('[DB Connection Error] ' . $dbErrorMessage);
+    }
+
+    // キャッシュ設定（Supabase永続キャッシュ + ローカルファイルキャッシュ併用）
     $cacheDir = __DIR__ . '/cache';
     if (!is_dir($cacheDir)) {
-        mkdir($cacheDir, 0777, true);
+        @mkdir($cacheDir, 0777, true);
     }
-    $cacheFile = $cacheDir . '/' . md5($normalizedQuery) . '.xml';
+    $cacheKey = md5($normalizedQuery);
+    $cacheFile = $cacheDir . '/' . $cacheKey . '.xml';
     $cacheLimit = 86400; // キャッシュ有効期限（24時間 = 86400秒）
-    $cacheFallbackLimit = 604800; // API失敗時のフォールバック用保持期限（7日間 = 604800秒）
+    $cacheFallbackLimit = 2592000; // API失敗時のフォールバック用保持期限（30日間）
 
-    // 保持期限を超えた古いキャッシュファイルのみ削除（API失敗時のフォールバックを残す）
+    // 保持期限を超えた古いローカルキャッシュファイルのみ削除
     foreach (glob($cacheDir . "/*.xml") ?: [] as $file) {
         if (is_file($file) && (time() - filemtime($file) > $cacheFallbackLimit)) {
             @unlink($file);
         }
     }
 
+    // DBキャッシュテーブルの確認・読み込み
+    $dbCacheAvailable = false;
+    $dbCachedXmlString = null;
+    $dbCachedTimestamp = 0;
+
+    if ($pdo !== null) {
+        try {
+            $cacheStmt = $pdo->prepare(
+                "SELECT response_xml, EXTRACT(EPOCH FROM updated_at)::bigint AS updated_ts
+                 FROM api_cache
+                 WHERE cache_key = :cache_key"
+            );
+            $cacheStmt->execute([':cache_key' => $cacheKey]);
+            $cacheRow = $cacheStmt->fetch();
+            $dbCacheAvailable = true;
+            if ($cacheRow && !empty($cacheRow['response_xml'])) {
+                $dbCachedXmlString = $cacheRow['response_xml'];
+                $dbCachedTimestamp = (int)$cacheRow['updated_ts'];
+            }
+        } catch (PDOException $e) {
+            if ($e->getCode() === '42P01') {
+                // api_cache テーブル未作成時は自動作成を試みる
+                try {
+                    $pdo->exec(
+                        "CREATE TABLE IF NOT EXISTS api_cache (
+                            cache_key VARCHAR(32) PRIMARY KEY,
+                            query_text TEXT NOT NULL,
+                            response_xml TEXT NOT NULL,
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )"
+                    );
+                    $dbCacheAvailable = true;
+                    error_log('[NDL DB Cache] created api_cache table automatically.');
+                } catch (PDOException $createErr) {
+                    error_log('[NDL DB Cache Error] failed to create api_cache table: ' . $createErr->getMessage());
+                }
+            } else {
+                error_log('[NDL DB Cache Error] read failed: ' . $e->getMessage());
+            }
+        }
+    }
+
     $response = false;
     $xml = false;
     $usedFallbackCache = false;
+    $now = time();
 
     $prevLibxmlErrors = libxml_use_internal_errors(true);
 
-    // キャッシュが存在し、かつ期限内かチェック
-    if (file_exists($cacheFile) && (time() - filemtime($cacheFile) < $cacheLimit)) {
+    // 1. 期限内のキャッシュをチェック（DB優先、なければファイル）
+    if ($dbCachedXmlString !== null && ($now - $dbCachedTimestamp) < $cacheLimit) {
+        $cachedXml = simplexml_load_string($dbCachedXmlString);
+        if ($cachedXml !== false) {
+            $response = $dbCachedXmlString;
+            $xml = $cachedXml;
+        } else {
+            libxml_clear_errors();
+        }
+    }
+
+    if ($xml === false && file_exists($cacheFile) && ($now - filemtime($cacheFile)) < $cacheLimit) {
         $cached = @file_get_contents($cacheFile);
         $cachedXml = $cached ? simplexml_load_string($cached) : false;
         if ($cachedXml !== false) {
@@ -224,14 +328,14 @@
         }
     }
 
+    // 2. キャッシュがない、または古い場合はAPIを叩く
     if ($xml === false) {
-        // キャッシュがない、または古い場合はAPIを叩く
         $options = [
             'http' => [
                 'method' => 'GET',
                 'header' => "User-Agent: KawagoeMapping/1.0 (https://github.com/yoyosasa512/kawagoe_mapping)\r\n" .
                             "Accept: application/xml, text/xml;q=0.9, */*;q=0.8\r\n",
-                'timeout' => 15,
+                'timeout' => 30,
                 'ignore_errors' => true,
             ]
         ];
@@ -275,22 +379,71 @@
             } else {
                 $response = $rawResponse;
                 $xml = $parsedXml;
+
+                // ローカルファイルに保存
                 if (@file_put_contents($cacheFile, $rawResponse) === false) {
                     error_log(sprintf('[NDL Cache Warning] failed to write cache file: %s', $cacheFile));
+                }
+
+                // Supabase（PostgreSQL）に永続キャッシュとして保存
+                if ($pdo !== null && $dbCacheAvailable) {
+                    try {
+                        $upsertStmt = $pdo->prepare(
+                            "INSERT INTO api_cache (cache_key, query_text, response_xml, updated_at)
+                             VALUES (:cache_key, :query_text, :response_xml, NOW())
+                             ON CONFLICT (cache_key) DO UPDATE
+                             SET query_text = EXCLUDED.query_text,
+                                 response_xml = EXCLUDED.response_xml,
+                                 updated_at = NOW()"
+                        );
+                        $upsertStmt->execute([
+                            ':cache_key' => $cacheKey,
+                            ':query_text' => $normalizedQuery,
+                            ':response_xml' => $rawResponse,
+                        ]);
+
+                        // 保持期限を超えたDBキャッシュを間引き削除
+                        if (mt_rand(1, 50) === 1) {
+                            $pdo->exec("DELETE FROM api_cache WHERE updated_at < NOW() - INTERVAL '30 days'");
+                        }
+                    } catch (PDOException $e) {
+                        error_log('[NDL DB Cache Error] write failed: ' . $e->getMessage());
+                    }
                 }
             }
         }
 
-        // API取得に失敗した場合、期限切れでも既存キャッシュがあればフォールバック表示
-        if ($xml === false && file_exists($cacheFile)) {
-            $fallback = @file_get_contents($cacheFile);
-            $fallbackXml = $fallback ? simplexml_load_string($fallback) : false;
-            if ($fallbackXml !== false) {
-                $response = $fallback;
-                $xml = $fallbackXml;
-                $usedFallbackCache = true;
-                error_log(sprintf('[NDL Cache Fallback] query="%s" file="%s" mtime="%s"', $normalizedQuery, basename($cacheFile), date('c', filemtime($cacheFile))));
-            } else {
+        // 3. API取得に失敗した場合、期限切れでも既存キャッシュ（DBとファイルのうち新しい方）でフォールバック表示
+        if ($xml === false) {
+            $fallbackCandidates = [];
+            if ($dbCachedXmlString !== null) {
+                $fallbackCandidates[] = [
+                    'source' => 'db',
+                    'mtime' => $dbCachedTimestamp,
+                    'data' => $dbCachedXmlString,
+                ];
+            }
+            if (file_exists($cacheFile)) {
+                $fileData = @file_get_contents($cacheFile);
+                if ($fileData !== false && $fileData !== '') {
+                    $fallbackCandidates[] = [
+                        'source' => 'file',
+                        'mtime' => (int)filemtime($cacheFile),
+                        'data' => $fileData,
+                    ];
+                }
+            }
+            usort($fallbackCandidates, fn($a, $b) => $b['mtime'] <=> $a['mtime']);
+
+            foreach ($fallbackCandidates as $candidate) {
+                $fallbackXml = simplexml_load_string($candidate['data']);
+                if ($fallbackXml !== false) {
+                    $response = $candidate['data'];
+                    $xml = $fallbackXml;
+                    $usedFallbackCache = true;
+                    error_log(sprintf('[NDL Cache Fallback] query="%s" source="%s" key="%s" mtime="%s"', $normalizedQuery, $candidate['source'], $cacheKey, date('c', $candidate['mtime'])));
+                    break;
+                }
                 libxml_clear_errors();
             }
         }
@@ -319,67 +472,38 @@
     // マッチした地点を抽出
     $matchedLocations = [];
     if (!empty($ndlTitlesCombined)) {
-        try {
-            // 環境変数からDB情報を取得（Docker/Render対応）
-            $dbUrl = getenv('DATABASE_URL');
-            if ($dbUrl) {
-                // DATABASE_URL形式 (postgresql://user:pass@host:port/dbname?query) を解析
-                $p = parse_url($dbUrl);
-                $dbHost = $p['host'] ?? 'localhost';
-                $dbPort = $p['port'] ?? '5432';
-                $dbUser = $p['user'] ?? 'postgres';
-                $dbPass = $p['pass'] ?? '';
-                $dbName = ltrim($p['path'] ?? 'postgres', '/');
-                $dbQuery = $p['query'] ?? '';
+        if ($pdo === null) {
+            echo "DBエラー: " . htmlspecialchars($dbErrorMessage ?? '接続できませんでした。');
+        } else {
+            try {
+                $stmt = $pdo->query("SELECT name, display_name, latitude, longitude, tags FROM spots");
+                $spots = $stmt->fetchAll();
 
-                $dsn = "pgsql:host={$dbHost};port={$dbPort};dbname={$dbName}";
-                if (!empty($dbQuery)) {
-                    parse_str($dbQuery, $params);
-                    foreach ($params as $k => $v) {
-                        $dsn .= ";{$k}={$v}";
-                    }
-                }
-            } else {
-                // 個別の環境変数からの取得（従来通りのフォールバック）
-                $dbHost = getenv('DB_HOST') ?: 'localhost';
-                $dbName = getenv('DB_NAME') ?: 'postgres';
-                $dbUser = getenv('DB_USER') ?: 'root';
-                $dbPass = getenv('DB_PASS') ?: '';
-                $dbPort = getenv('DB_PORT') ?: '5432';
-                $dsn = "pgsql:host={$dbHost};port={$dbPort};dbname={$dbName}";
-            }
-
-            $pdo = new PDO($dsn, $dbUser, $dbPass, [
-                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            ]);
-            $stmt = $pdo->query("SELECT name, display_name, latitude, longitude, tags FROM spots");
-            $spots = $stmt->fetchAll();
-
-            foreach ($spots as $spot) {
-                $spotName = trim($spot['name']);
-                $isMatched = false;
-                // 1. スポットの具体的な名前が文献タイトルに含まれているか（最優先・高精度）
-                if ($spotName !== '' && mb_strpos($ndlTitlesCombined, $spotName) !== false) {
-                    $isMatched = true;
-                } else {
-                    // 2. 検索クエリにタグが含まれ、かつ文献タイトルにもそのタグが含まれているか（カテゴリ検索対応）
-                    $tagValue = $spot['tags'] ?? '';
-                    $tagArray = preg_split('/[\s,]+/u', $tagValue, -1, PREG_SPLIT_NO_EMPTY);
-                    foreach ($tagArray as $tag) {
-                        $cleanTag = ltrim($tag, '#'); // #があれば除去
-                        if (!empty($cleanTag) && 
-                            (mb_strpos($query, $cleanTag) !== false || mb_strpos($query, $spotName) !== false) && 
-                            mb_strpos($ndlTitlesCombined, $cleanTag) !== false) {
-                            $isMatched = true;
-                            break;
+                foreach ($spots as $spot) {
+                    $spotName = trim($spot['name']);
+                    $isMatched = false;
+                    // 1. スポットの具体的な名前が文献タイトルに含まれているか（最優先・高精度）
+                    if ($spotName !== '' && mb_strpos($ndlTitlesCombined, $spotName) !== false) {
+                        $isMatched = true;
+                    } else {
+                        // 2. 検索クエリにタグが含まれ、かつ文献タイトルにもそのタグが含まれているか（カテゴリ検索対応）
+                        $tagValue = $spot['tags'] ?? '';
+                        $tagArray = preg_split('/[\s,]+/u', $tagValue, -1, PREG_SPLIT_NO_EMPTY);
+                        foreach ($tagArray as $tag) {
+                            $cleanTag = ltrim($tag, '#'); // #があれば除去
+                            if (!empty($cleanTag) && 
+                                (mb_strpos($query, $cleanTag) !== false || mb_strpos($query, $spotName) !== false) && 
+                                mb_strpos($ndlTitlesCombined, $cleanTag) !== false) {
+                                $isMatched = true;
+                                break;
+                            }
                         }
                     }
+                    if ($isMatched) $matchedLocations[] = $spot;
                 }
-                if ($isMatched) $matchedLocations[] = $spot;
+            } catch (PDOException $e) {
+                echo "DBエラー: " . htmlspecialchars($e->getMessage());
             }
-        } catch (PDOException $e) {
-            echo "DBエラー: " . htmlspecialchars($e->getMessage());
         }
     }
 
