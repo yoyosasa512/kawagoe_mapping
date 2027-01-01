@@ -1,0 +1,12 @@
+.git
+.gitignore
+.github
+.env
+.env.*
+env.txt
+docker-compose.yml
+*.sql
+*.py
+add_data_template.txt
+kawagoe_heritage.txt
+kawagoe_heritage_processed.txt
